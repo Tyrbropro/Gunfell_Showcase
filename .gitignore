@@ -1,0 +1,22 @@
+# Cursor / IDE
+.cursorrules
+.cursor/
+.vscode/
+*.code-workspace
+
+# Rojo / Studio binary noise
+sourcemap.json
+*.rbxl
+*.rbxlx
+*.rbxl.lock
+*.rbxm
+*.rbxmx
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Secrets
+.env
+.env.*

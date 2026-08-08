@@ -1,0 +1,54 @@
+{
+  "name": "Gunfell_ShowCase",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "$className": "ReplicatedStorage",
+      "Shared": {
+        "$path": "src/Shared"
+      },
+      "Remotes": {
+        "$className": "Folder",
+        "UpdateMoveState": {
+          "$className": "RemoteEvent"
+        },
+        "FireStart": {
+          "$className": "RemoteEvent"
+        },
+        "FireStop": {
+          "$className": "RemoteEvent"
+        },
+        "FireAim": {
+          "$className": "RemoteEvent"
+        },
+        "Reload": {
+          "$className": "RemoteEvent"
+        },
+        "WeaponFired": {
+          "$className": "RemoteEvent"
+        },
+        "AmmoUpdated": {
+          "$className": "RemoteEvent"
+        },
+        "TracerFx": {
+          "$className": "RemoteEvent"
+        }
+      }
+    },
+    "ServerScriptService": {
+      "$className": "ServerScriptService",
+      "Server": {
+        "$path": "src/Server"
+      }
+    },
+    "StarterPlayer": {
+      "$className": "StarterPlayer",
+      "StarterPlayerScripts": {
+        "$className": "StarterPlayerScripts",
+        "Client": {
+          "$path": "src/Client"
+        }
+      }
+    }
+  }
+}
