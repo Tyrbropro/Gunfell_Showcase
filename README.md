@@ -49,19 +49,6 @@ Optional: a Workspace reference rig (e.g. `AK ANIMATION`) for Motor6D authoring 
 
 Showcase-tuned numbers live in `src/Shared/GunConfig.luau`. **Ask before changing** combat/movement finals (Pattern table, PatternScale, RPM, BaseDamage, hitgroup mults, movement speeds).
 
-## What to show in a clip
-
-1. Counter-strafe / walk vs run footstep feel  
-2. Full-auto wall spray (pattern + recovery) standing vs crouch  
-3. Run / jump inaccuracy vs stand still  
-4. Hitscan hitgroups on a Dummy  
-5. Tracers + muzzle flash + impact marks  
-
-## Credits
-
-- Clean-room systems code — this project  
-- Toolbox AK / SFX / VFX — _[add creator names]_  
-
 ## License / IP
 
 Clean-room CS-inspired feel only. Not affiliated with Valve. Do not ship Valve trademarks or ripped CS assets.
