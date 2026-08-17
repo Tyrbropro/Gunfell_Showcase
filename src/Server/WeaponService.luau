@@ -1,27 +1,10 @@
 -- Discord: tyrbropro | Roblox: Maximcka09
 --!strict
 --[[
-	WeaponService is the server-side AK hitscan authority for this showcase.
-
-	Clients only get to say they started/stopped firing, reloaded, or send a look
-	Vector3. Mag, reserve, spray index, ray origin, hit part, hitgroup, and damage
-	are decided here. If the client claims "I hit their head for 144" we ignore it;
-	we only care about what our own ray and Part map say.
-
-	This is a simple metatable class (WeaponService.__index). Each Player gets a
-	WeaponState with ammo, reload lock, firing flag, lastAim, and sprayIndex so
-	that clock lives on the server and remotes cannot forge it past intent checks.
-
-	Look vectors go through sanitizeLook, FireAim is capped around 60 Hz, and shot
-	spacing is gated by lastFireClock against RPM so spamming remotes cannot break
-	cadence. Rays start from server Head/HRP (getEyeOrigin), not a client camera.
-	Inaccuracy uses MovementAuthority's combat snapshot (physics stance/speed), not
-	whatever speed the client felt like reporting. Hits come from Workspace:Raycast,
-	then Part name to hitgroup to TakeDamage.
-
-	Every remote and the Heartbeat sit on a Maid. On leave we cancel pending reload
-	threads and clear maps; Destroy cancels reloads, wipes state, then Maid:Destroy
-	so connections do not linger after the service is gone.
+	Server AK authority: ammo, spray index, hitscan, hitgroup damage.
+	Clients send fire/reload intent and sanitized look vectors only.
+	Metatable class with per-player WeaponState; Maid owns remotes and Heartbeat.
+	Rays and damage come from server rays, not remote hit claims.
 ]]
 
 local Players = game:GetService("Players")
@@ -44,8 +27,7 @@ export type WeaponState = {
 	firing: boolean,
 	lastFireClock: number,
 	lastAim: Vector3,
-	-- 0-based spray row; can be fractional while recovering (floor picks the entry).
-	sprayIndex: number,
+	sprayIndex: number, -- fractional during recovery; floor picks the pattern row
 	reloadThread: thread?,
 }
 
@@ -61,39 +43,29 @@ export type WeaponService = {
 local WeaponService = {}
 WeaponService.__index = WeaponService
 
--- FireAim only. Actual shot spacing is lastFireClock vs 60/RPM.
-local AIM_RATE_MIN = 1 / 60
+local AIM_RATE_MIN = 1 / 60 -- FireAim cap; shot spacing uses lastFireClock vs RPM
 local LOOK_EPS = 1e-4
 
 local function isFiniteNumber(n: unknown): boolean
-	-- NaN is the only value that fails n == n; also strip ±inf before Unit.
 	return typeof(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
 end
 
---[[
-	Remote look comes in as "any". We only accept a real Vector3 with finite axes;
-	NaN/inf will wreck Unit and ray math so those packets die here. Zero-length is
-	useless too. Everything that passes gets forced to .Unit because the cast is
-	direction * MaxRange. Without that, someone could ship a huge magnitude and
-	effectively stretch the ray past GunConfig.MaxRange. After Unit, range is only
-	whatever the server config says.
-]]
 local function sanitizeLook(payload: any): Vector3?
 	if typeof(payload) ~= "Vector3" then
 		return nil
 	end
 	local v = payload :: Vector3
 	if not isFiniteNumber(v.X) or not isFiniteNumber(v.Y) or not isFiniteNumber(v.Z) then
-		return nil
+		return nil -- NaN or inf breaks Unit and ray math downstream
 	end
 	if v.Magnitude < LOOK_EPS then
 		return nil
 	end
-	return v.Unit
+	return v.Unit -- Unit here; Raycast below multiplies by GunConfig.MaxRange for length
 end
 
 local function findHumanoid(inst: Instance): Humanoid?
-	-- Walk up from the hit Part until we find a character Humanoid (if any).
+	-- ray hits a limb Part; walk parents until we find the character Model
 	local current: Instance? = inst
 	while current do
 		if current:IsA("Model") then
@@ -107,22 +79,14 @@ local function findHumanoid(inst: Instance): Humanoid?
 	return nil
 end
 
---[[
-	Ray origin is taken from the server copy of the character (Head, or HRP with a
-	fixed eye offset). We do not take a camera CFrame or an origin from the remote.
-	If you trust the client's eye position they can plant it inside geometry or past
-	cover and shoot through walls while still sending a normal look vector. Aim
-	direction is still client-informed after sanitizeLook; the start point is not.
-	Slight FP mismatch is fine compared to wallbang origins.
-]]
 local function getEyeOrigin(character: Model): Vector3?
 	local head = character:FindFirstChild("Head")
 	if head and head:IsA("BasePart") then
-		return head.Position
+		return head.Position -- server Head, not client camera CFrame
 	end
 	local root = character:FindFirstChild("HumanoidRootPart")
 	if root and root:IsA("BasePart") then
-		return root.Position + Vector3.new(0, 1.5, 0)
+		return root.Position + Vector3.new(0, 1.5, 0) -- R15 edge case: Head missing, eye height off HRP
 	end
 	return nil
 end
@@ -142,7 +106,6 @@ local function playOneShotOnPart(part: BasePart, templateName: string, folderNam
 		sound.Looped = false
 		sound.Parent = part
 		sound:Play()
-		-- Ended can miss if the Part dies mid-play; delay is the cleanup backstop.
 		sound.Ended:Once(function()
 			sound:Destroy()
 		end)
@@ -175,7 +138,7 @@ local function playOneShotOnPart(part: BasePart, templateName: string, folderNam
 	end
 end
 
-local IMPACT_MARK_LIFETIME = 18 -- long enough to read a full-mag spray on a wall
+local IMPACT_MARK_LIFETIME = 18
 
 local function scheduleDestroy(instance: Instance, lifetime: number)
 	task.delay(lifetime, function()
@@ -185,11 +148,6 @@ local function scheduleDestroy(instance: Instance, lifetime: number)
 	end)
 end
 
---[[
-	Thin mark seated with CFrame.lookAt along the hit normal, nudged out a hair so
-	it does not z-fight. Lives in Workspace, never parented to a character or Dummy
-	(those would leave stuck decals). CanQuery off so our own marks do not eat rays.
-]]
 local function spawnDurableBulletMark(position: Vector3, normal: Vector3): BasePart
 	local mark = Instance.new("Part")
 	mark.Name = "GunfellBulletMark"
@@ -243,7 +201,6 @@ local function tryEmitImpactParticles(parent: Instance, template: Instance)
 end
 
 local function spawnWorldImpact(position: Vector3, normal: Vector3)
-	-- Particles alone vanish; the durable mark is what makes the spray readable.
 	local mark = spawnDurableBulletMark(position, normal)
 
 	local folder = ReplicatedStorage:FindFirstChild("VFX")
@@ -282,7 +239,6 @@ function WeaponService.new(movement: MovementAuthority.MovementAuthority): Weapo
 		_maid = Maid.new(),
 		_states = {} :: { [Player]: WeaponState },
 		_remotes = Remotes.WaitFor(),
-		-- Combat move from server physics feeds cone size and crouch spray scale.
 		_movement = movement,
 	}, WeaponService)
 	return (self :: any) :: WeaponService
@@ -307,15 +263,13 @@ function WeaponService:_getState(player: Player): WeaponState
 end
 
 function WeaponService:_pushAmmo(player: Player)
-	-- HUD mirrors server mag; client never writes ammo back.
 	local state = self:_getState(player)
 	self._remotes.AmmoUpdated:FireClient(player, state.mag, state.reserve, state.reloading)
 end
 
 function WeaponService:_cancelReload(state: WeaponState)
-	-- Kill the delayed reload before we drop Player state, or it can write after leave.
 	if state.reloadThread then
-		task.cancel(state.reloadThread)
+		task.cancel(state.reloadThread) -- delayed reload must not run after PlayerRemoving
 		state.reloadThread = nil
 	end
 	state.reloading = false
@@ -333,14 +287,14 @@ function WeaponService:_beginReload(player: Player)
 		return
 	end
 
-	state.firing = false
+	state.firing = false -- reload lock stops Heartbeat from firing mid-swap
 	state.reloading = true
 	self:_pushAmmo(player)
 
 	state.reloadThread = task.delay(GunConfig.ReloadDuration, function()
 		state.reloadThread = nil
 		if not self._states[player] then
-			return
+			return -- player left before the timer finished
 		end
 		local need = GunConfig.MagazineSize - state.mag
 		local take = math.min(need, state.reserve)
@@ -352,9 +306,8 @@ function WeaponService:_beginReload(player: Player)
 end
 
 function WeaponService:_recoverSpray(state: WeaponState, dt: number)
-	-- Hold fire = no recovery. After RecoveryDelay we roll sprayIndex down with dt.
 	if state.firing then
-		return
+		return -- spray index only rolls back while not holding fire
 	end
 	if state.sprayIndex <= 0 then
 		state.sprayIndex = 0
@@ -362,24 +315,11 @@ function WeaponService:_recoverSpray(state: WeaponState, dt: number)
 	end
 	local elapsed = os.clock() - state.lastFireClock
 	if elapsed < GunConfig.Spray.RecoveryDelay then
-		return
+		return -- brief pause after last shot before index starts falling
 	end
-	state.sprayIndex = math.max(0, state.sprayIndex - GunConfig.Spray.RecoveryPerSecond * dt)
+	state.sprayIndex = math.max(0, state.sprayIndex - GunConfig.Spray.RecoveryPerSecond * dt) -- keep fractional between rows while easing down
 end
 
---[[
-	One server bullet. The client does not get to dictate hits.
-
-	We validate the shooter (alive, not reloading, mag left, usable origin/aim), then
-	build aim: floor(sprayIndex) into the deterministic spray table (crouch scales it
-	via GetCombatMoveState), then layer server-only Gaussian cone inaccuracy so the
-	client cannot shrink spread by lying. Mag and sprayIndex update before the ray so
-	empty probes still cost ammo. Raycast from eye along sprayedLook * MaxRange with
-	self excluded. If we hit another Humanoid's Part we map Part.Name to hitgroup and
-	TakeDamage here; no limb argument from the client. World hits get impact FX;
-	characters/Dummy do not get lasting marks stuck on them. WeaponFired / TracerFx
-	are just cosmetics mirroring this result for punch, bloom, and tracers.
-]]
 function WeaponService:_fireShot(player: Player, state: WeaponState)
 	local character = player.Character
 	if not character then
@@ -390,7 +330,7 @@ function WeaponService:_fireShot(player: Player, state: WeaponState)
 		return
 	end
 	if state.reloading or state.mag <= 0 then
-		state.firing = false
+		state.firing = false -- empty mag or reload should not leave firing stuck true
 		return
 	end
 
@@ -399,32 +339,32 @@ function WeaponService:_fireShot(player: Player, state: WeaponState)
 		return
 	end
 
-	local look = state.lastAim
+	local look = state.lastAim -- latest sanitized FireStart/FireAim direction, not live camera each frame
 	if look.Magnitude < LOOK_EPS then
 		return
 	end
 	look = look.Unit
 
-	local shotIndex = math.floor(state.sprayIndex + 1e-4)
+	local shotIndex = math.floor(state.sprayIndex + 1e-4) -- epsilon avoids float drift picking the wrong row
 	shotIndex = math.clamp(shotIndex, 0, SprayPattern.getMaxIndex())
-	local move = self._movement:GetCombatMoveState(player)
+	local move = self._movement:GetCombatMoveState(player) -- move snapshot from MovementAuthority, not the FireAim packet
 	local crouching = move.crouching
 	local patternScale = SprayPattern.getPatternScale(crouching)
-	local idealLook = SprayPattern.applyToLook(look, shotIndex, patternScale)
+	local idealLook = SprayPattern.applyToLook(look, shotIndex, patternScale) -- deterministic spray from table + crouch scale
 	local coneDeg = Inaccuracy.computeConeDegrees(move)
-	local sprayedLook = Inaccuracy.applyCone(idealLook, coneDeg)
+	local sprayedLook = Inaccuracy.applyCone(idealLook, coneDeg) -- Gaussian jitter layered on spray; cone size came from move state above
 
 	state.mag -= 1
-	state.lastFireClock = os.clock()
-	state.sprayIndex = math.min(SprayPattern.getMaxIndex(), state.sprayIndex + 1)
-	self:_pushAmmo(player)
+	state.lastFireClock = os.clock() -- RPM gate lives here; Heartbeat compares now against this next frame
+	state.sprayIndex = math.min(SprayPattern.getMaxIndex(), state.sprayIndex + 1) -- bump before ray so shotIndex in WeaponFired matches the row we just fired
+	self:_pushAmmo(player) -- push before Raycast so spamming empty still burns ammo
 
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.FilterDescendantsInstances = { character }
+	params.FilterDescendantsInstances = { character } -- own character filtered out so muzzle rays don't self-hit
 	params.IgnoreWater = true
 
-	local result = Workspace:Raycast(origin, sprayedLook * GunConfig.MaxRange, params)
+	local result = Workspace:Raycast(origin, sprayedLook * GunConfig.MaxRange, params) -- MaxRange is the cast length because lastAim was Unit'd upstream
 	local hitPos = if result then result.Position else origin + sprayedLook * GunConfig.MaxRange
 	local hitNormal = if result then result.Normal else -sprayedLook
 
@@ -433,12 +373,12 @@ function WeaponService:_fireShot(player: Player, state: WeaponState)
 	if result and result.Instance:IsA("BasePart") then
 		local part = result.Instance
 		hitHumanoid = findHumanoid(part)
-		if hitHumanoid and hitHumanoid ~= humanoid then
-			hitgroup = Hitgroups.resolveFromPart(part)
+		if hitHumanoid and hitHumanoid ~= humanoid then -- same character Humanoid would be self-damage
+			hitgroup = Hitgroups.resolveFromPart(part) -- limb name from whatever Part the ray actually touched
 			local damage = Hitgroups.computeDamage(hitgroup)
 			hitHumanoid:TakeDamage(damage)
 		elseif not hitHumanoid then
-			spawnWorldImpact(hitPos, hitNormal)
+			spawnWorldImpact(hitPos, hitNormal) -- world geometry only; no decals parented to characters
 		end
 	end
 
@@ -447,7 +387,6 @@ function WeaponService:_fireShot(player: Player, state: WeaponState)
 		playOneShotOnPart(root, "Fire", "SFX")
 		if hitHumanoid then
 			if hitgroup == "Head" then
-				-- Play on shooter and victim so both hear it even at long range.
 				playOneShotOnPart(root, "head shot", "SFX")
 				local victimModel = hitHumanoid.Parent
 				if victimModel and victimModel:IsA("Model") then
@@ -465,14 +404,13 @@ function WeaponService:_fireShot(player: Player, state: WeaponState)
 		end
 	end
 
-	-- Punch/bloom must use the same shotIndex/crouch the ray already used.
-	self._remotes.WeaponFired:FireClient(player, hitPos, hitHumanoid ~= nil, hitgroup, shotIndex, crouching)
+	self._remotes.WeaponFired:FireClient(player, hitPos, hitHumanoid ~= nil, hitgroup, shotIndex, crouching) -- shotIndex/crouch match what the ray used
 	self._remotes.TracerFx:FireAllClients(player, hitPos)
 
 	if state.mag <= 0 then
 		state.firing = false
 		if state.reserve > 0 then
-			self:_beginReload(player)
+			self:_beginReload(player) -- auto reload when the last round leaves the mag
 		end
 	end
 end
@@ -482,8 +420,9 @@ function WeaponService:Start()
 	local fireInterval = 60 / GunConfig.RPM
 	local lastAimClock: { [Player]: number } = {}
 
+	-- GiveConnection registers remotes + Heartbeat; Maid:Destroy() drops them all on teardown
 	self._maid:GiveConnection(remotes.FireStart.OnServerEvent:Connect(function(player: Player, lookPayload: any)
-		if typeof(player) ~= "Instance" or not player:IsA("Player") then
+		if typeof(player) ~= "Instance" or not player:IsA("Player") then -- first arg can be spoofed; bail on garbage
 			return
 		end
 		local look = sanitizeLook(lookPayload)
@@ -495,11 +434,10 @@ function WeaponService:Start()
 			return
 		end
 		state.lastAim = look
-		state.firing = true
-		-- First shot on press when RPM allows; hold is handled on Heartbeat.
+		state.firing = true -- set even when RPM blocks the instant shot; Heartbeat still polls hold-fire
 		local now = os.clock()
 		if now - state.lastFireClock >= fireInterval then
-			self:_fireShot(player, state)
+			self:_fireShot(player, state) -- instant first shot on press; Heartbeat handles hold-fire
 		end
 	end))
 
@@ -507,9 +445,8 @@ function WeaponService:Start()
 		if typeof(player) ~= "Instance" or not player:IsA("Player") then
 			return
 		end
-		-- Idempotent on purpose: stuck firing=true permanently blocks spray recovery.
 		local state = self:_getState(player)
-		state.firing = false
+		state.firing = false -- always clear; stuck true blocks _recoverSpray forever
 	end))
 
 	self._maid:GiveConnection(remotes.FireAim.OnServerEvent:Connect(function(player: Player, lookPayload: any)
@@ -519,7 +456,7 @@ function WeaponService:Start()
 		local now = os.clock()
 		local last = lastAimClock[player]
 		if last and (now - last) < AIM_RATE_MIN then
-			return
+			return -- aim updates capped separately from RPM
 		end
 		lastAimClock[player] = now
 
@@ -538,23 +475,14 @@ function WeaponService:Start()
 		self:_beginReload(player)
 	end))
 
-	--[[
-		One Heartbeat drives full-auto and spray recovery for everyone.
-
-		Per-player while/task.wait loops mean N extra resume points, more jitter, and
-		a thread table to babysit on Destroy. Here we pay one scheduler callback per
-		frame, walk _states, and share the same now/dt so RPM gates and recovery steps
-		do not drift apart between shooters. Maid owns the single connection so teardown
-		is one Disconnect. lastFireClock still enforces RPM; this loop only polls who
-		is holding fire.
-	]]
 	self._maid:GiveConnection(RunService.Heartbeat:Connect(function(dt: number)
-		local now = os.clock()
+		-- one callback for all players; per-player task.wait loops drift RPM and spray recovery apart
+		local now = os.clock() -- one clock read shared by every player this frame
 		for player, state in self._states do
 			self:_recoverSpray(state, dt)
-			if state.firing and not state.reloading then
+			if state.firing and not state.reloading then -- _beginReload clears firing and sets reloading; both must pass here
 				if now - state.lastFireClock >= fireInterval then
-					self:_fireShot(player, state)
+					self:_fireShot(player, state) -- hold-fire polling; lastFireClock enforces RPM
 				end
 			end
 		end
@@ -570,9 +498,8 @@ function WeaponService:Start()
 		if state then
 			self:_cancelReload(state)
 		end
-		-- Do not let Player-keyed tables grow forever across join/leave.
 		self._states[player] = nil
-		lastAimClock[player] = nil
+		lastAimClock[player] = nil -- per-player maps must not grow across join/leave cycles
 	end))
 
 	for _, player in Players:GetPlayers() do
@@ -583,11 +510,10 @@ end
 
 function WeaponService:Destroy()
 	for _, state in self._states do
-		self:_cancelReload(state)
+		self:_cancelReload(state) -- pending reload threads must die before we wipe state tables
 	end
 	table.clear(self._states)
-	-- Remotes + Heartbeat come down with the Maid.
-	self._maid:Destroy()
+	self._maid:Destroy() -- tears down Heartbeat and every remote wired through GiveConnection
 end
 
 return WeaponService
